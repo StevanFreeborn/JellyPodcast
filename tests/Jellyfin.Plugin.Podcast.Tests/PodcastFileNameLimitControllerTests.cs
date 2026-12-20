@@ -28,4 +28,12 @@ public sealed class PodcastFileNameLimitControllerTests
 
     Assert.IsType<BadRequestObjectResult>(controller.GetFileNameLimit(path));
   }
+
+  [Fact]
+  public void GetFileNameLimit_RejectsInvalidPath()
+  {
+    var controller = new PodcastFileNameLimitController();
+
+    Assert.IsType<BadRequestObjectResult>(controller.GetFileNameLimit("invalid\0path"));
+  }
 }
