@@ -33,6 +33,7 @@
                 Point a Jellyfin <strong>Books</strong> library (recommended for playback resume tracking) or
                 <strong>Music</strong> library at this path.
               </div>
+              <div id="libraryPathLimit" class="fieldDescription">Checking filesystem filename limit…</div>
             </div>
 
             <div class="checkboxContainer checkboxContainer-withDescription">
@@ -293,10 +294,46 @@
         pluginUniqueId: 'a3af35b9-8c3f-4349-8fcb-18561540fbfc'
       };
 
+      PodcastConfig.checkLibraryPathLimit = function () {
+        var path = document.getElementById('libraryPath').value.trim();
+        var limitDescription = document.getElementById('libraryPathLimit');
+
+        if (!path) {
+          limitDescription.textContent = 'Enter a library path to check its filename limit.';
+          return;
+        }
+
+        limitDescription.textContent = 'Checking filesystem filename limit…';
+        ApiClient.fetch({
+          url: ApiClient.getUrl('/Podcast/FileNameLimit?path=' + encodeURIComponent(path)),
+          type: 'GET',
+          dataType: 'json'
+        }).then(function (result) {
+          var maxLength = result.MaxComponentLength || result.maxComponentLength;
+          var unit = result.Unit || result.unit;
+          var isFallback = result.IsFallback || result.isFallback;
+
+          if (typeof maxLength !== 'number' || !unit) {
+            throw new Error('The server returned an invalid filename limit.');
+          }
+
+          limitDescription.textContent = isFallback
+            ? 'Could not detect the filesystem limit; filenames will use a conservative limit of ' +
+              maxLength + ' ' + unit.toLowerCase() + '.'
+            : 'Filesystem filename limit: ' + maxLength + ' ' + unit.toLowerCase() +
+              ' per path component. Generated names will be shortened to fit.';
+        }).catch(function () {
+          limitDescription.textContent = 'Could not determine the filesystem filename limit.';
+        });
+      };
+
+      document.getElementById('libraryPath').addEventListener('change', PodcastConfig.checkLibraryPathLimit);
+
       document.getElementById('PodcastConfigPage').addEventListener('pageshow', function () {
         Dashboard.showLoadingMsg();
         ApiClient.getPluginConfiguration(PodcastConfig.pluginUniqueId).then(function (config) {
           document.getElementById('libraryPath').value = config.LibraryPath || '/config/data/podcasts';
+          PodcastConfig.checkLibraryPathLimit();
           document.getElementById('downloadThumbnails').checked = config.DownloadThumbnails !== false;
           document.getElementById('maxEpisodesPerPodcast').value = config.MaxEpisodesPerPodcast || 50;
           document.getElementById('enableAutoCleanup').checked = config.EnableAutoCleanup || false;
