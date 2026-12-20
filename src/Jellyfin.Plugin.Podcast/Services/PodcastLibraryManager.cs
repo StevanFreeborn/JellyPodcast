@@ -112,6 +112,17 @@ public partial class PodcastLibraryManager(
     }
 
     Directory.CreateDirectory(libraryPath);
+    var fileNameLimit = FileSystemNameLimitProvider.GetLimit(libraryPath);
+
+    if (fileNameLimit.IsFallback)
+    {
+      LogFileNameLimitFallback(
+        _logger,
+        libraryPath,
+        fileNameLimit.MaxComponentLength,
+        fileNameLimit.Unit
+      );
+    }
 
     var enabledFeeds = config.PodcastFeeds.Where(f => f.Enabled && string.IsNullOrWhiteSpace(f.Url) is false).ToList();
     LogRefreshStarting(_logger, enabledFeeds.Count);
@@ -139,6 +150,7 @@ public partial class PodcastLibraryManager(
         var feedResult = await ProcessPodcastFeedAsync(
           feedConfig,
           libraryPath,
+          fileNameLimit,
           config,
           sliceStart,
           sliceEnd,
@@ -177,6 +189,7 @@ public partial class PodcastLibraryManager(
   private async Task<LibraryRefreshResult> ProcessPodcastFeedAsync(
     PodcastFeed feedConfig,
     string libraryPath,
+    FileSystemNameLimit fileNameLimit,
     PluginConfiguration config,
     double sliceStart,
     double sliceEnd,
@@ -198,8 +211,30 @@ public partial class PodcastLibraryManager(
       ? feedConfig.CustomName.Trim()
       : feedData.Title;
 
-    var podcastDir = Path.Combine(libraryPath, AudioFileNaming.SanitizeFileName(podcastTitle));
+    var podcastDirectoryNameLength = Math.Min(AudioFileNaming.MaxFileNameLength, fileNameLimit.MaxComponentLength);
+    var podcastDirectoryNameBytes = fileNameLimit.Unit is FileNameLengthUnit.Bytes
+      ? fileNameLimit.MaxComponentLength
+      : 0;
+    var podcastDir = Path.Combine(
+      libraryPath,
+      AudioFileNaming.SanitizeFileName(
+        podcastTitle,
+        maxLength: podcastDirectoryNameLength,
+        maxUtf8Bytes: podcastDirectoryNameBytes
+      )
+    );
     Directory.CreateDirectory(podcastDir);
+    var episodeFileNameLimit = FileSystemNameLimitProvider.GetLimit(podcastDir);
+
+    if (episodeFileNameLimit.IsFallback)
+    {
+      LogPodcastFileNameLimitFallback(
+        _logger,
+        podcastDir,
+        episodeFileNameLimit.MaxComponentLength,
+        episodeFileNameLimit.Unit
+      );
+    }
 
     EnsureFeedIdentityPersisted(podcastDir, feedConfig);
 
@@ -305,6 +340,7 @@ public partial class PodcastLibraryManager(
           trackNumber,
           episodeCoverBytes,
           feedConfig,
+          episodeFileNameLimit,
           cancellationToken
         ).ConfigureAwait(false);
 
@@ -363,6 +399,7 @@ public partial class PodcastLibraryManager(
     uint trackNumber,
     byte[]? coverArtBytes,
     PodcastFeed feedConfig,
+    FileSystemNameLimit fileNameLimit,
     CancellationToken cancellationToken
   )
   {
@@ -370,7 +407,10 @@ public partial class PodcastLibraryManager(
       episode.PubDate,
       episode.Title,
       episode.MediaType,
-      episode.MediaUrl
+      episode.MediaUrl,
+      fileNameLimit.MaxComponentLength,
+      fileNameLimit.Unit is FileNameLengthUnit.Bytes,
+      episodeGuid
     );
 
     var destinationPath = Path.Combine(podcastDir, fileName);
@@ -388,7 +428,10 @@ public partial class PodcastLibraryManager(
         episode.PubDate,
         episode.Title,
         responseContentType,
-        episode.MediaUrl
+        episode.MediaUrl,
+        fileNameLimit.MaxComponentLength,
+        fileNameLimit.Unit is FileNameLengthUnit.Bytes,
+        episodeGuid
       );
 
       if (string.Equals(resolvedFileName, fileName, StringComparison.OrdinalIgnoreCase) is false)
@@ -855,6 +898,12 @@ public partial class PodcastLibraryManager(
 
   [LoggerMessage(Level = LogLevel.Warning, Message = "Library path is not configured")]
   private static partial void LogLibraryPathMissing(ILogger logger);
+
+  [LoggerMessage(Level = LogLevel.Warning, Message = "Could not determine filename limit for {LibraryPath}; using a conservative limit of {MaxComponentLength} {LengthUnit}.")]
+  private static partial void LogFileNameLimitFallback(ILogger logger, string libraryPath, int maxComponentLength, FileNameLengthUnit lengthUnit);
+
+  [LoggerMessage(Level = LogLevel.Warning, Message = "Could not determine filename limit for podcast directory {PodcastDirectory}; using a conservative limit of {MaxComponentLength} {LengthUnit}.")]
+  private static partial void LogPodcastFileNameLimitFallback(ILogger logger, string podcastDirectory, int maxComponentLength, FileNameLengthUnit lengthUnit);
 
   [LoggerMessage(Level = LogLevel.Information, Message = "Starting podcast library refresh. Processing {Count} enabled feeds")]
   private static partial void LogRefreshStarting(ILogger logger, int count);

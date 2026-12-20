@@ -1,3 +1,5 @@
+using System.Text;
+
 using Jellyfin.Plugin.Podcast.Services;
 
 namespace Jellyfin.Plugin.Podcast.Tests;
@@ -92,6 +94,99 @@ public sealed class AudioFileNamingTests
     Assert.True(result.Length is <= AudioFileNaming.MaxFileNameLength);
     Assert.StartsWith("2026-11-23 - ", result);
     Assert.EndsWith(".mp3", result);
+  }
+
+  [Fact]
+  public void BuildEpisodeFileName_RespectsByteLimitIncludingTemporaryAndSidecarSuffixes()
+  {
+    var title = string.Concat(Enumerable.Repeat("🎙️", 100));
+
+    var result = AudioFileNaming.BuildEpisodeFileName(
+      new DateTime(2026, 11, 23),
+      title,
+      "audio/opus",
+      maxComponentLength: 143,
+      maxComponentLengthInBytes: true,
+      uniqueId: "episode-guid"
+    );
+    var stem = Path.GetFileNameWithoutExtension(result);
+
+    Assert.True(Encoding.UTF8.GetByteCount(result + ".tmp") <= 143);
+    Assert.True(Encoding.UTF8.GetByteCount(stem + ".jpeg.tmp") <= 143);
+    Assert.Contains("~", stem, StringComparison.Ordinal);
+    Assert.EndsWith(".opus", result, StringComparison.Ordinal);
+  }
+
+  [Fact]
+  public void BuildEpisodeFileName_UsesStableUniqueSuffixWhenTitleIsTruncated()
+  {
+    var title = new string('A', 200);
+
+    var first = AudioFileNaming.BuildEpisodeFileName(
+      new DateTime(2026, 11, 23),
+      title,
+      "audio/mpeg",
+      maxComponentLength: 80,
+      maxComponentLengthInBytes: true,
+      uniqueId: "episode-one"
+    );
+    var repeat = AudioFileNaming.BuildEpisodeFileName(
+      new DateTime(2026, 11, 23),
+      title,
+      "audio/mpeg",
+      maxComponentLength: 80,
+      maxComponentLengthInBytes: true,
+      uniqueId: "episode-one"
+    );
+    var otherEpisode = AudioFileNaming.BuildEpisodeFileName(
+      new DateTime(2026, 11, 23),
+      title,
+      "audio/mpeg",
+      maxComponentLength: 80,
+      maxComponentLengthInBytes: true,
+      uniqueId: "episode-two"
+    );
+
+    Assert.Equal(first, repeat);
+    Assert.NotEqual(first, otherEpisode);
+  }
+
+  [Fact]
+  public void BuildEpisodeFileName_ThrowsWhenFilesystemLimitCannotFitBaseName()
+  {
+    Assert.Throws<PathTooLongException>(() =>
+      AudioFileNaming.BuildEpisodeFileName(
+        new DateTime(2026, 11, 23),
+        "Episode",
+        "audio/mpeg",
+        maxComponentLength: 20,
+        maxComponentLengthInBytes: true
+      )
+    );
+  }
+
+  [Fact]
+  public void BuildEpisodeFileName_ThrowsWhenUniqueSuffixCannotFit()
+  {
+    Assert.Throws<PathTooLongException>(() =>
+      AudioFileNaming.BuildEpisodeFileName(
+        new DateTime(2026, 11, 23),
+        "Long episode title",
+        "audio/mpeg",
+        maxComponentLength: 23,
+        maxComponentLengthInBytes: true,
+        uniqueId: "episode-guid"
+      )
+    );
+  }
+
+  [Fact]
+  public void SanitizeFileName_TruncatesOnUtf8RuneBoundaries()
+  {
+    var result = AudioFileNaming.SanitizeFileName("🎙️🎙️🎙️", maxLength: 10, maxUtf8Bytes: 10);
+
+    Assert.Equal("🎙️", result);
+    Assert.True(Encoding.UTF8.GetByteCount(result) <= 10);
   }
 
   [Theory]

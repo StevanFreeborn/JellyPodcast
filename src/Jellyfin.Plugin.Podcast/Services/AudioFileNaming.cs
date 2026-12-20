@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace Jellyfin.Plugin.Podcast.Services;
@@ -16,6 +17,7 @@ public static class AudioFileNaming
   public const int MaxFileNameLength = 200;
 
   private const string DefaultExtension = ".mp3";
+  private const int MaxSidecarTemporarySuffixLength = 9;
 
   private static readonly SearchValues<char> IllegalChars =
     SearchValues.Create(['<', '>', ':', '"', '/', '\\', '|', '?', '*']);
@@ -39,8 +41,9 @@ public static class AudioFileNaming
   /// </summary>
   /// <param name="input">The raw title or name.</param>
   /// <param name="maxLength">Maximum output character length.</param>
+  /// <param name="maxUtf8Bytes">Maximum output UTF-8 byte length, or zero when no byte limit applies.</param>
   /// <returns>A sanitized, non-empty filename segment.</returns>
-  public static string SanitizeFileName(string? input, int maxLength = MaxFileNameLength)
+  public static string SanitizeFileName(string? input, int maxLength = MaxFileNameLength, int maxUtf8Bytes = 0)
   {
     if (string.IsNullOrWhiteSpace(input))
     {
@@ -90,9 +93,31 @@ public static class AudioFileNaming
       return "Untitled";
     }
 
-    if (maxLength is > 0 && sanitized.Length > maxLength)
+    if (
+      (maxLength is > 0 && sanitized.Length > maxLength) ||
+      (maxUtf8Bytes is > 0 && Encoding.UTF8.GetByteCount(sanitized) > maxUtf8Bytes)
+    )
     {
-      sanitized = sanitized[..maxLength].Trim().TrimEnd('.');
+      var truncatedBuilder = new StringBuilder(Math.Min(sanitized.Length, maxLength is > 0 ? maxLength : sanitized.Length));
+      var utf16Length = 0;
+      var utf8ByteLength = 0;
+
+      foreach (var rune in sanitized.EnumerateRunes())
+      {
+        if (
+          (maxLength is > 0 && utf16Length + rune.Utf16SequenceLength > maxLength) ||
+          (maxUtf8Bytes is > 0 && utf8ByteLength + rune.Utf8SequenceLength > maxUtf8Bytes)
+        )
+        {
+          break;
+        }
+
+        truncatedBuilder.Append(rune.ToString());
+        utf16Length += rune.Utf16SequenceLength;
+        utf8ByteLength += rune.Utf8SequenceLength;
+      }
+
+      sanitized = truncatedBuilder.ToString().Trim().TrimEnd('.');
 
       if (string.IsNullOrWhiteSpace(sanitized))
       {
@@ -153,9 +178,20 @@ public static class AudioFileNaming
   /// <param name="title">Episode title.</param>
   /// <param name="contentType">Enclosure MIME content type.</param>
   /// <param name="mediaUrl">Optional enclosure URL for extension inference.</param>
+  /// <param name="maxComponentLength">Filesystem component limit, or zero to use the default limit.</param>
+  /// <param name="maxComponentLengthInBytes">Whether the filesystem component limit is measured in bytes.</param>
+  /// <param name="uniqueId">Stable episode identifier used to distinguish truncated titles.</param>
   /// <returns>A safe episode filename including extension.</returns>
   [SuppressMessage("Design", "CA1054:URI-like parameters should not be strings", Justification = "RSS enclosures may provide raw or partial URL strings.")]
-  public static string BuildEpisodeFileName(DateTime pubDate, string title, string? contentType, string? mediaUrl = null)
+  public static string BuildEpisodeFileName(
+    DateTime pubDate,
+    string title,
+    string? contentType,
+    string? mediaUrl = null,
+    int maxComponentLength = 0,
+    bool maxComponentLengthInBytes = false,
+    string? uniqueId = null
+  )
   {
     var datePrefix = pubDate != DateTime.MinValue
       ? pubDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
@@ -163,8 +199,54 @@ public static class AudioFileNaming
 
     var extension = ResolveExtension(mediaUrl, contentType);
     const string separator = " - ";
-    var titleBudget = Math.Max(16, MaxFileNameLength - datePrefix.Length - separator.Length - extension.Length);
-    var safeTitle = SanitizeFileName(title, titleBudget);
+    var maxFileNameLength = MaxFileNameLength;
+    var maxFileNameUtf8Bytes = 0;
+
+    if (maxComponentLength is > 0)
+    {
+      var temporarySuffixBudget = Math.Max(".tmp".Length, MaxSidecarTemporarySuffixLength - extension.Length);
+      var availableLength = maxComponentLength - temporarySuffixBudget;
+
+      if (availableLength <= datePrefix.Length + separator.Length + extension.Length)
+      {
+        throw new PathTooLongException("The filesystem filename limit is too small for a dated episode filename.");
+      }
+
+      maxFileNameLength = Math.Min(maxFileNameLength, availableLength);
+      if (maxComponentLengthInBytes)
+      {
+        maxFileNameUtf8Bytes = availableLength;
+      }
+    }
+
+    var fixedName = $"{datePrefix}{separator}{extension}";
+    var titleBudget = maxFileNameLength - fixedName.Length;
+    var titleByteBudget = maxFileNameUtf8Bytes is > 0
+      ? maxFileNameUtf8Bytes - Encoding.UTF8.GetByteCount(fixedName)
+      : 0;
+    var cleanedTitle = SanitizeFileName(title, maxLength: 0);
+    var titleNeedsTruncation =
+      cleanedTitle.Length > titleBudget ||
+      (titleByteBudget is > 0 && Encoding.UTF8.GetByteCount(cleanedTitle) > titleByteBudget);
+    var truncationSuffix = titleNeedsTruncation
+      ? $"~{Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(uniqueId ?? title)).AsSpan(0, 4))}"
+      : string.Empty;
+
+    if (titleNeedsTruncation)
+    {
+      titleBudget -= truncationSuffix.Length;
+      if (titleByteBudget is > 0)
+      {
+        titleByteBudget -= Encoding.UTF8.GetByteCount(truncationSuffix);
+      }
+
+      if (titleBudget <= 0 || (maxFileNameUtf8Bytes is > 0 && titleByteBudget <= 0))
+      {
+        throw new PathTooLongException("The filesystem filename limit is too small for a unique episode filename.");
+      }
+    }
+
+    var safeTitle = SanitizeFileName(cleanedTitle, titleBudget, titleByteBudget) + truncationSuffix;
 
     return $"{datePrefix}{separator}{safeTitle}{extension}";
   }
